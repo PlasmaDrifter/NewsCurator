@@ -1953,7 +1953,7 @@ button.danger:hover { border-color: var(--danger); color: var(--danger); }
   gap: 14px;
 }
 
-.settings-col-stacked > .settings-card:first-child {
+.settings-col-stacked > .settings-card {
   flex: 0 0 auto;
 }
 
@@ -1968,10 +1968,11 @@ button.danger:hover { border-color: var(--danger); color: var(--danger); }
   .settings-col-stacked {
     grid-column: span 2;
     flex-direction: row;
+    flex-wrap: wrap;
     gap: 14px;
   }
   .settings-col-stacked > .settings-card {
-    flex: 1 !important;
+    flex: 1 1 260px !important;
   }
 }
 

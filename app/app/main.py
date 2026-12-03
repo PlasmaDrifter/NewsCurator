@@ -57,7 +57,7 @@ except Exception:
 def get_local_now_str() -> str:
     return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-APP_VERSION = "v0.8.9"
+APP_VERSION = "v0.8.10"
 GITHUB_REPO = "PlasmaDrifter/NewsCurator"
 
 _refresh_interval_event = threading.Event()
@@ -750,6 +750,7 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('border_opacity', '0.5')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('border_size', '3')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('retention_days', '14')")
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('history_retention_days', '30')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('refresh_interval', '30')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('favicon', '/static/favicons/newspaper.svg')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('favicon_version', '1')")
@@ -1079,7 +1080,7 @@ def fetch_feed(conn, feed_row, use_cache: bool = False):
     return _save_feed_result(conn, result)
 
 
-def cleanup_old_articles(days=None):
+def cleanup_old_articles(days=None, history_days=None):
     with closing(get_db()) as conn, conn:
         if days is None:
             try:
@@ -1087,18 +1088,28 @@ def cleanup_old_articles(days=None):
             except Exception:
                 days = 14
         days = max(1, min(3650, days))
+
+        if history_days is None:
+            try:
+                history_days = int(get_setting(conn, "history_retention_days", "30"))
+            except Exception:
+                history_days = 30
+        history_days = max(1, min(3650, history_days))
+
         cursor = conn.execute(
             """DELETE FROM articles 
-               WHERE datetime(fetched_at) < datetime('now', '-' || ? || ' days')
-               AND (read_at IS NULL OR datetime(read_at) < datetime('now', '-' || ? || ' days'))
-               AND (is_bookmarked = 0 OR is_bookmarked IS NULL)""",
-            (days, days)
+               WHERE (is_bookmarked = 0 OR is_bookmarked IS NULL)
+               AND (
+                   (read_at IS NULL AND datetime(fetched_at) < datetime('now', '-' || ? || ' days'))
+                   OR (read_at IS NOT NULL AND datetime(read_at) < datetime('now', '-' || ? || ' days'))
+               )""",
+            (days, history_days)
         )
         deleted = cursor.rowcount
         if deleted > 0:
-            print(f"Cleaned up {deleted} articles older than {days} days", flush=True)
+            print(f"Cleaned up {deleted} expired articles (unviewed > {days}d, viewed > {history_days}d)", flush=True)
         else:
-            print(f"Retention check: 0 articles older than {days} days to clean up", flush=True)
+            print(f"Retention check: 0 expired articles to clean up (unviewed > {days}d, viewed > {history_days}d)", flush=True)
 
         # Reclaim fragmented DB space when freelist grows large (>33% of file)
         try:
@@ -1735,6 +1746,7 @@ def feeds_page(request: Request):
         border_opacity = float(get_setting(conn, "border_opacity", "0.5"))
         border_size = int(get_setting(conn, "border_size", "3"))
         retention_days = get_setting(conn, "retention_days", "14")
+        history_retention_days = get_setting(conn, "history_retention_days", "30")
         refresh_interval = get_setting(conn, "refresh_interval", "30")
         active_favicon = get_setting(conn, "favicon", "/static/favicons/newspaper.svg")
         favicon_version = get_setting(conn, "favicon_version", "1")
@@ -1764,6 +1776,7 @@ def feeds_page(request: Request):
         "border_opacity": border_opacity,
         "border_size": border_size,
         "retention_days": retention_days,
+        "history_retention_days": history_retention_days,
         "refresh_interval": refresh_interval,
         "active_favicon": active_favicon,
         "favicon_version": favicon_version,
@@ -1960,7 +1973,19 @@ def update_retention(retention_days: str = Form(...)):
         days = 14
     with closing(get_db()) as conn, conn:
         set_setting(conn, "retention_days", str(days))
-        cleanup_old_articles(days)
+    cleanup_old_articles(days=days)
+    return RedirectResponse("/feeds", status_code=303)
+
+
+@app.post("/settings/update-history-retention")
+def update_history_retention(history_retention_days: str = Form(...)):
+    try:
+        days = max(1, min(3650, int(history_retention_days)))
+    except Exception:
+        days = 30
+    with closing(get_db()) as conn, conn:
+        set_setting(conn, "history_retention_days", str(days))
+    cleanup_old_articles(history_days=days)
     return RedirectResponse("/feeds", status_code=303)
 
 
