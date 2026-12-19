@@ -10,6 +10,8 @@ DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 DATA_DIR="${REPO_DIR}/app/data"
 VENV_DIR="${REPO_DIR}/app/.venv"
+BIND_HOST="${NEWSCURATOR_HOST:-127.0.0.1}"
+BIND_PORT="${NEWSCURATOR_PORT:-5006}"
 
 echo "========================================="
 echo "       NewsCurator Installation         "
@@ -35,7 +37,6 @@ if [ ! -d "${VENV_DIR}" ]; then
 fi
 
 echo "Installing Python dependencies from requirements.txt..."
-"${VENV_DIR}/bin/pip" install --upgrade pip
 "${VENV_DIR}/bin/pip" install -r "${REPO_DIR}/app/requirements.txt"
 
 echo "Creating systemd user service unit..."
@@ -47,7 +48,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${REPO_DIR}/app
-ExecStart=${VENV_DIR}/bin/uvicorn app.main:app --host 0.0.0.0 --port 5006
+ExecStart="${VENV_DIR}/bin/uvicorn" app.main:app --host ${BIND_HOST} --port ${BIND_PORT}
 Restart=on-failure
 RestartSec=5
 
@@ -69,7 +70,7 @@ Type=Application
 Name=News Curator
 GenericName=RSS News Dashboard
 Comment=Self-hosted RSS news aggregator and dashboard
-Exec=xdg-open http://localhost:5006
+Exec=xdg-open http://localhost:${BIND_PORT}
 Icon=newscurator
 Terminal=false
 Categories=Network;News;Feed;
@@ -91,12 +92,12 @@ echo "Reloading systemd user daemon..."
 systemctl --user daemon-reload
 
 echo "Starting newscurator service..."
-systemctl --user start newscurator.service
 systemctl --user enable newscurator.service
+systemctl --user restart newscurator.service
 
 echo ""
 echo "========================================="
 echo "NewsCurator successfully installed and running!"
-echo "Dashboard URL:  http://localhost:5006"
+echo "Dashboard URL:  http://localhost:${BIND_PORT} (bound to ${BIND_HOST})"
 echo "Service Status: systemctl --user status newscurator.service"
 echo "========================================="

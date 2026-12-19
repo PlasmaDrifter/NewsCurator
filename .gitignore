@@ -9,5 +9,6 @@ build/
 dist/
 *.tar.gz
 *.zip
+app/data/
 app/static/favicons/uploads/
 

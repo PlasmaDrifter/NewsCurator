@@ -5,6 +5,7 @@
 
 set -euo pipefail
 
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
@@ -27,8 +28,8 @@ if command -v systemctl >/dev/null 2>&1; then
     fi
 fi
 
-# 2. Stop any background uvicorn processes if still running
-pkill -f "uvicorn app.main:app" 2>/dev/null || true
+# 2. Stop any remaining NewsCurator uvicorn process from this repo
+pkill -f "${REPO_DIR}/app/.venv/bin/uvicorn app.main:app" 2>/dev/null || true
 
 # 3. Remove installed service unit, desktop entry, and icon
 echo "Removing service definition, desktop entry, and icon..."
@@ -55,5 +56,5 @@ fi
 echo ""
 echo "========================================="
 echo "NewsCurator has been uninstalled."
-echo "Note: Your database data in app/data/news.db was preserved."
+echo "Note: Your database and uploads in app/data/ (news.db, uploads/) were preserved."
 echo "========================================="

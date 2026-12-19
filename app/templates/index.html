@@ -83,8 +83,9 @@
 
 <div class="card-grid {% if is_bookmarked_view %}bookmarked-view{% endif %} {% if is_history_view %}history-view{% endif %}">
   {% for a in articles %}
+  {% set safe_link = a.link | safe_url %}
   <article id="article-card-{{ a.id }}" class="card {% if a.status == 'read' %}read{% endif %}"
-    data-link="{{ a.link }}" data-id="{{ a.id }}"
+    data-link="{{ safe_link }}" data-id="{{ a.id }}"
     onclick="handleCardClick(event, this)" onauxclick="handleCardClick(event, this)"
     style="--card-idx: {{ loop.index0 % 24 }};{% if colored_borders and a.category_color %} border-color: {{ a.category_color | hex_to_rgba(border_opacity) }} !important; border-width: {{ border_size }}px !important;{% endif %}">
     
@@ -103,11 +104,11 @@
     </div>
     <div class="card-body">
       <h2 class="card-title">
-        <a href="{{ a.link }}" {% if open_in_new_tab %}target="_blank"{% else %}target="_self"{% endif %} rel="noopener" onclick="markAsRead({{ a.id }})" onauxclick="markAsRead({{ a.id }})">{{ a.title }}</a>
+        <a href="{{ safe_link or '#' }}" {% if open_in_new_tab %}target="_blank"{% else %}target="_self"{% endif %} rel="noopener noreferrer" onclick="markAsRead({{ a.id }})" onauxclick="markAsRead({{ a.id }})">{{ a.title }}</a>
       </h2>
       {% if a.summary %}<p class="card-summary">{{ a.summary }}</p>{% endif %}
       <div class="card-footer">
-        <span class="card-domain">{{ a.link | extract_domain }}</span>
+        <span class="card-domain">{{ safe_link | extract_domain }}</span>
         {% if is_history_view and a.read_at %}
         <span class="card-read-time" title="Read at {{ a.read_at }}">Seen {{ a.read_at | format_time_ago }}</span>
         {% else %}
@@ -165,6 +166,17 @@ function handleSourceChange(sourceId) {
   window.location.href = '/?' + params.toString();
 }
 
+function safeHttpUrl(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(String(url).trim(), window.location.origin);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch (e) {}
+  return '';
+}
+
 function handleCardClick(event, card) {
   // If clicked on bookmark button, do not navigate
   if (event.target.closest('.card-bookmark-btn')) {
@@ -174,7 +186,7 @@ function handleCardClick(event, card) {
   const selection = window.getSelection();
   if (selection && selection.toString().trim().length > 0) return;
 
-  const link = card.getAttribute('data-link');
+  const link = safeHttpUrl(card.getAttribute('data-link'));
   const id = card.getAttribute('data-id');
 
   if (id) {
@@ -272,6 +284,8 @@ function markAllAsRead() {
   formData.append('category', currentCategory);
   formData.append('source', currentSource);
   formData.append('q', searchQuery);
+  formData.append('bookmarked', isBookmarkedView ? '1' : '0');
+  formData.append('history', isHistoryView ? '1' : '0');
 
   fetch('/articles/mark-all-read', {
     method: 'POST',
@@ -382,10 +396,11 @@ function getThreeRowTargetY(targetIndex) {
 }
 
 function renderArticleCard(a, idx) {
+  const safeLink = safeHttpUrl(a.link);
   const article = document.createElement('article');
   article.id = `article-card-${a.id}`;
   article.className = `card ${a.status === 'read' ? 'read' : ''}`;
-  article.setAttribute('data-link', a.link);
+  article.setAttribute('data-link', safeLink);
   article.setAttribute('data-id', a.id);
   article.style.setProperty('--card-idx', idx % 24);
   article.onclick = (e) => handleCardClick(e, article);
@@ -410,7 +425,7 @@ function renderArticleCard(a, idx) {
     </div>
     <div class="card-body">
       <h2 class="card-title">
-        <a href="${escapeHtml(a.link)}" target="${openInNewTab ? '_blank' : '_self'}" rel="noopener" onclick="markAsRead(${a.id})" onauxclick="markAsRead(${a.id})">${escapeHtml(a.title)}</a>
+        <a href="${escapeHtml(safeLink || '#')}" target="${openInNewTab ? '_blank' : '_self'}" rel="noopener noreferrer" onclick="markAsRead(${a.id})" onauxclick="markAsRead(${a.id})">${escapeHtml(a.title)}</a>
       </h2>
       ${a.summary ? `<p class="card-summary">${escapeHtml(a.summary)}</p>` : ''}
       <div class="card-footer">
@@ -539,6 +554,9 @@ function setPillPosition(btn, animate = true) {
   }
 }
 
+let categoryRequestController = null;
+let categoryRequestSeq = 0;
+
 async function selectCategory(catName, btn, event, pushHistory = true) {
   if (event) {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) {
@@ -548,6 +566,12 @@ async function selectCategory(catName, btn, event, pushHistory = true) {
   }
 
   if (currentCategory === catName) return;
+
+  if (categoryRequestController) {
+    categoryRequestController.abort();
+  }
+  categoryRequestController = new AbortController();
+  const reqSeq = ++categoryRequestSeq;
 
   const container = document.querySelector('.cat-buttons');
   const oldActive = container ? container.querySelector('.cat-btn.active') : null;
@@ -596,9 +620,10 @@ async function selectCategory(catName, btn, event, pushHistory = true) {
       offset: 0,
       limit: 60
     });
-    const res = await fetch(`/api/articles?${params.toString()}`);
+    const res = await fetch(`/api/articles?${params.toString()}`, { signal: categoryRequestController.signal });
     if (!res.ok) throw new Error('Failed to fetch articles');
     const data = await res.json();
+    if (reqSeq !== categoryRequestSeq) return;
 
     if (grid) {
       grid.innerHTML = '';
@@ -623,11 +648,14 @@ async function selectCategory(catName, btn, event, pushHistory = true) {
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     console.error('Dynamic category switch failed, navigating normally:', err);
     window.location.href = btn.href;
   } finally {
-    isLoading = false;
-    if (loader) loader.style.display = 'none';
+    if (reqSeq === categoryRequestSeq) {
+      isLoading = false;
+      if (loader) loader.style.display = 'none';
+    }
   }
 }
 
@@ -680,9 +708,6 @@ function initSlidingPill() {
 document.addEventListener('DOMContentLoaded', function() {
   initSlidingPill();
 
-  const savedMode = localStorage.getItem('newscurator_view_mode') || 'grid';
-  applyViewMode(savedMode);
-
   // Dynamic loading on scroll with generous prefetch margin
   const sentinel = document.getElementById('infinite-scroll-sentinel');
   if (sentinel && hasMoreArticles) {
@@ -710,8 +735,47 @@ document.addEventListener('DOMContentLoaded', function() {
     let isWheelAnimating = false;
     let wheelCooldownTimer = null;
 
+    function isInsideScrollableContainer(el, deltaY) {
+      let node = el;
+      while (node && node !== document.body && node !== document.documentElement) {
+        const style = window.getComputedStyle(node);
+        const overflowY = style.overflowY;
+        if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight) {
+          if (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) return true;
+          if (deltaY < 0 && node.scrollTop > 0) return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    }
+
+    function getNearestStepIndex(scrollY) {
+      const grid = document.querySelector('.card-grid');
+      const rows = (typeof stepScrollRows === 'number' && stepScrollRows > 0) ? stepScrollRows : 3;
+      if (!grid) {
+        const step = getThreeRowStep();
+        return step > 0 ? Math.round(scrollY / step) : 0;
+      }
+      const cards = grid.querySelectorAll('.card');
+      const perStep = rows * getGridColumnCount(grid);
+      if (!cards.length || perStep <= 0) return 0;
+      const baseOffset = cards[0].offsetTop;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let stepIdx = 0; stepIdx * perStep < cards.length; stepIdx++) {
+        const targetY = cards[stepIdx * perStep].offsetTop - baseOffset;
+        const dist = Math.abs(scrollY - targetY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = stepIdx;
+        }
+      }
+      return bestIdx;
+    }
+
     window.addEventListener('wheel', function(e) {
       if (e.target.closest('select, textarea, pre, input')) return;
+      if (isInsideScrollableContainer(e.target, e.deltaY)) return;
       if (Math.abs(e.deltaY) < 20) return;
 
       e.preventDefault();
@@ -720,7 +784,7 @@ document.addEventListener('DOMContentLoaded', function() {
       if (step <= 0) return;
 
       if (!isWheelAnimating) {
-        currentStepIndex = Math.round(window.scrollY / step);
+        currentStepIndex = getNearestStepIndex(window.scrollY);
       }
 
       if (e.deltaY > 0) {
@@ -754,10 +818,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     window.addEventListener('scroll', function() {
       if (!isWheelAnimating) {
-        const step = getThreeRowStep();
-        if (step > 0) {
-          currentStepIndex = Math.round(window.scrollY / step);
-        }
+        currentStepIndex = getNearestStepIndex(window.scrollY);
       }
     }, { passive: true });
   }

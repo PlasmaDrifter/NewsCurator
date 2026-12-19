@@ -1,31 +1,150 @@
-import os
-import sys
-import shutil
-import re
-import html
-import uuid
-import sqlite3
-import time
-import threading
-import hashlib
-import json
-import socket
-import urllib.request
-import urllib.error
-import email.utils
-import concurrent.futures
-import xml.etree.ElementTree as ET
-import xml.parsers.expat
-from urllib.parse import urlsplit, urlunsplit
+import asyncio
 import collections
+import concurrent.futures
+import email.utils
+import hashlib
+import html
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
-from typing import Optional
-from contextlib import closing
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import xml.parsers.expat
+from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated, TypedDict
+from urllib.parse import urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+import feedparser
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+
+def _form_str(form, key: str, default: str = "") -> str:
+    """Extract a string field from Starlette FormData safely."""
+    val = form.get(key, default)
+    return val if isinstance(val, str) else default
+
+
+def _safe_int(val, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        parsed = default
+    if min_val is not None:
+        parsed = max(min_val, parsed)
+    if max_val is not None:
+        parsed = min(max_val, parsed)
+    return parsed
+
+
+def _safe_float(val, default: float, min_val: float | None = None, max_val: float | None = None) -> float:
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        parsed = default
+    if min_val is not None:
+        parsed = max(min_val, parsed)
+    if max_val is not None:
+        parsed = min(max_val, parsed)
+    return parsed
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQL LIKE wildcards using backslash as the escape character."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _safe_http_url(url: str | None) -> str:
+    """Allow only http/https URLs with a non-empty host; return empty string otherwise."""
+    if not url or not isinstance(url, str):
+        return ""
+    cleaned = url.strip()
+    try:
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            return cleaned
+    except ValueError:
+        return ""
+    return ""
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    """Return True if the IP address is globally routable (not private/loopback/link-local)."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_public_http_url(url: str) -> bool:
+    """Validate an http/https URL and block loopback/private/link-local targets unless opted out."""
+    if not _safe_http_url(url):
+        return False
+    if os.environ.get("NEWSCURATOR_ALLOW_PRIVATE_FEEDS") == "1":
+        return True
+    try:
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").strip().rstrip(".")
+        if not host:
+            return False
+        if host.lower() in ("localhost", "localhost.localdomain"):
+            return False
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return _is_public_ip(host)
+        addrinfos = socket.getaddrinfo(
+            host,
+            parsed.port or (443 if parsed.scheme.lower() == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+        if not addrinfos:
+            return False
+        return all(_is_public_ip(str(info[4][0])) for info in addrinfos)
+    except (OSError, ValueError):
+        return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects to non-http(s) schemes or private/internal IP addresses."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _validate_public_http_url(newurl):
+            raise urllib.error.URLError(f"Blocked redirect to disallowed URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+_MAX_FEED_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap per feed download
+_MAX_FAVICON_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap per favicon upload
+_ALLOWED_RELEASE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-.+_][0-9A-Za-z.-]+)?$")
 
 def safe_redirect_url(target: str, default: str = "/") -> str:
     """
@@ -51,25 +170,33 @@ def safe_redirect_url(target: str, default: str = "/") -> str:
 
 try:
     LOCAL_TZ = ZoneInfo(os.environ.get("APP_TIMEZONE", os.environ.get("TZ", "America/Phoenix")))
-except Exception:
-    LOCAL_TZ = timezone.utc
+except (KeyError, ValueError, OSError):
+    LOCAL_TZ = UTC
 
 def get_local_now_str() -> str:
     return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-APP_VERSION = "v0.8.10"
+APP_VERSION = "v0.8.11"
 GITHUB_REPO = "PlasmaDrifter/NewsCurator"
 
 _refresh_interval_event = threading.Event()
 _refresh_lock = threading.Lock()
 _update_fetch_lock = threading.Lock()
+_update_cache_lock = threading.Lock()
 
-UPDATE_CACHE = {
-    "last_checked": 0,
+
+class UpdateCacheState(TypedDict):
+    last_checked: float
+    latest_version: str
+    release_url: str
+    has_update: bool
+
+
+UPDATE_CACHE: UpdateCacheState = {
+    "last_checked": 0.0,
     "latest_version": APP_VERSION,
     "release_url": f"https://github.com/{GITHUB_REPO}/releases",
     "has_update": False,
-    "lock": threading.Lock(),
 }
 
 def get_cached_github_update(enabled=True):
@@ -82,7 +209,7 @@ def get_cached_github_update(enabled=True):
             "current_version": APP_VERSION,
             "check_enabled": False,
         }
-    with UPDATE_CACHE["lock"]:
+    with _update_cache_lock:
         return {
             "has_update": UPDATE_CACHE["has_update"],
             "latest_version": UPDATE_CACHE["latest_version"],
@@ -108,7 +235,7 @@ def parse_version_tuple(v_str: str):
 def is_newer_version(latest: str, current: str) -> bool:
     try:
         return parse_version_tuple(latest) > parse_version_tuple(current)
-    except Exception:
+    except (TypeError, ValueError):
         return False
 
 def check_github_update(force=False, enabled=True):
@@ -123,7 +250,7 @@ def check_github_update(force=False, enabled=True):
 
     with _update_fetch_lock:
         now = time.time()
-        with UPDATE_CACHE["lock"]:
+        with _update_cache_lock:
             if not force and (now - UPDATE_CACHE["last_checked"] < 3600) and UPDATE_CACHE["last_checked"] > 0:
                 return {
                     "has_update": UPDATE_CACHE["has_update"],
@@ -143,12 +270,13 @@ def check_github_update(force=False, enabled=True):
                 }
             )
             with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                tag = data.get("tag_name", "").strip()
-                html_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"
+                data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
+                tag = str(data.get("tag_name", "")).strip()
+                raw_html_url = str(data.get("html_url") or "")
+                html_url = raw_html_url if raw_html_url.startswith(f"https://github.com/{GITHUB_REPO}/") else f"https://github.com/{GITHUB_REPO}/releases"
                 has_update = bool(tag and is_newer_version(tag, APP_VERSION))
 
-                with UPDATE_CACHE["lock"]:
+                with _update_cache_lock:
                     UPDATE_CACHE["last_checked"] = now
                     UPDATE_CACHE["latest_version"] = tag or APP_VERSION
                     UPDATE_CACHE["release_url"] = html_url
@@ -161,8 +289,8 @@ def check_github_update(force=False, enabled=True):
                     "current_version": APP_VERSION,
                     "check_enabled": True,
                 }
-        except Exception:
-            with UPDATE_CACHE["lock"]:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError):
+            with _update_cache_lock:
                 # On error, wait 10 min before next attempt to avoid spamming
                 UPDATE_CACHE["last_checked"] = now - 3000
                 return {
@@ -186,12 +314,13 @@ class InMemoryLogBuffer:
             self.buffer.append(line)
 
     def get_logs(self, limit=500, search=""):
+        safe_limit = _safe_int(limit, default=300, min_val=1, max_val=1000)
         with self.lock:
             logs = list(self.buffer)
         if search:
             s = search.lower()
             logs = [line for line in logs if s in line.lower()]
-        return logs[-limit:]
+        return logs[-safe_limit:]
 
     def clear(self):
         with self.lock:
@@ -206,28 +335,56 @@ class TeeStream:
         self.line_buf = ""
         self.lock = threading.Lock()
 
+    @property
+    def encoding(self):
+        return getattr(self.original_stream, "encoding", "utf-8")
+
+    @property
+    def errors(self):
+        return getattr(self.original_stream, "errors", "replace")
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self.original_stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            return False
+
+    def writable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self.original_stream.fileno()
+
+    def _record_line(self, line: str):
+        stripped = line.strip()
+        if stripped:
+            if not stripped.startswith("["):
+                ts = get_local_now_str()
+                stripped = f"[{ts}] {stripped}"
+            self.buffer_obj.append(stripped)
+
     def write(self, data):
         try:
             self.original_stream.write(data)
-        except Exception:
+        except OSError:
             pass
         if not data:
-            return
+            return 0
         with self.lock:
             self.line_buf += data
             while "\n" in self.line_buf:
                 line, self.line_buf = self.line_buf.split("\n", 1)
-                stripped = line.strip()
-                if stripped:
-                    if not stripped.startswith("["):
-                        ts = get_local_now_str()
-                        stripped = f"[{ts}] {stripped}"
-                    self.buffer_obj.append(stripped)
+                self._record_line(line)
+        return len(data)
 
     def flush(self):
+        with self.lock:
+            if self.line_buf.strip():
+                self._record_line(self.line_buf)
+                self.line_buf = ""
         try:
             self.original_stream.flush()
-        except Exception:
+        except OSError:
             pass
 
 sys.stdout = TeeStream(sys.stdout, log_buffer)
@@ -235,12 +392,6 @@ sys.stderr = TeeStream(sys.stderr, log_buffer)
 
 # Safeguard against hung/unresponsive remote feed sockets blocking background worker threads
 socket.setdefaulttimeout(20.0)
-
-import feedparser
-from fastapi import FastAPI, Form, Request, UploadFile, File, HTTPException
-from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse, Response
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 
 # Base directory for static files and templates (supports PyInstaller bundle extraction)
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -282,12 +433,54 @@ if bundle_uploads.exists() and bundle_uploads.is_dir():
             except Exception:
                 pass
 
-app = FastAPI(title="News Curator")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    cleanup_old_articles()
+    t = threading.Thread(target=background_refresher, daemon=True)
+    t.start()
+    yield
+
+
+app = FastAPI(title="News Curator", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def security_and_csrf_middleware(request: Request, call_next):
+    # Reject cross-site state-changing browser requests (CSRF protection)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
+
+        host = request.headers.get("host", "").lower()
+        origin = request.headers.get("origin")
+        if origin is not None:
+            origin_clean = origin.strip().lower()
+            if origin_clean == "null":
+                return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+            origin_host = urlsplit(origin_clean).netloc.lower()
+            if host and origin_host != host:
+                return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+        else:
+            referer = request.headers.get("referer")
+            if referer:
+                referer_host = urlsplit(referer.strip().lower()).netloc.lower()
+                if host and referer_host and referer_host != host:
+                    return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
 
 # Mount persistent uploads first so /static/favicons/uploads/... routes here seamlessly
 app.mount("/static/favicons/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploaded_favicons")
 app.mount("/static", StaticFiles(directory=str(BUNDLE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BUNDLE_DIR / "templates"))
+templates.env.filters["safe_url"] = _safe_http_url
 
 MONTH_ABBR = {
     1: "Jan.", 2: "Feb.", 3: "Mar.", 4: "Apr.", 5: "May",
@@ -296,9 +489,9 @@ MONTH_ABBR = {
 
 def _parse_iso_utc(iso_str: str) -> datetime:
     """Parse an ISO-8601 timestamp string and ensure it is UTC-aware."""
-    dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(str(iso_str))
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt
 
 
@@ -338,7 +531,7 @@ def format_time_ago(iso_str):
         return "never"
     try:
         dt = _parse_iso_utc(iso_str)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         diff = now - dt
         seconds = diff.total_seconds()
         if seconds < 0:
@@ -363,7 +556,7 @@ def is_older_than_day(iso_str):
         return True
     try:
         dt = _parse_iso_utc(iso_str)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         return (now - dt).total_seconds() > 86400
     except Exception:
         return False
@@ -384,11 +577,9 @@ def format_fetched_minutes(fetched_at_str):
         return ""
     try:
         dt = _parse_iso_utc(fetched_at_str)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         diff = now - dt
-        total_minutes = int(diff.total_seconds() // 60)
-        if total_minutes < 0:
-            total_minutes = 0
+        total_minutes = max(int(diff.total_seconds() // 60), 0)
 
         # Tier 1: Under 180 minutes (0 to 179m)
         if total_minutes < 180:
@@ -470,8 +661,9 @@ DEFAULT_FEEDS = [
 
 def get_db():
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
-    conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -502,8 +694,8 @@ def get_custom_themes(conn):
         for r in rows:
             try:
                 colors = json.loads(r["colors_json"])
-            except Exception:
-                colors = dict(THEME_MAP["default"]["colors"])
+            except (json.JSONDecodeError, TypeError):
+                colors = dict(THEME_DEFAULT_COLORS)
             themes.append({
                 "id": f"custom_{r['id']}",
                 "db_id": r["id"],
@@ -512,7 +704,7 @@ def get_custom_themes(conn):
                 "created_at": r["created_at"],
             })
         return themes
-    except Exception:
+    except sqlite3.Error:
         return []
 
 
@@ -524,11 +716,12 @@ def get_setting(conn, key, default="0"):
         return default
 
 
-def set_setting(conn, key, value):
+def set_setting(conn, key, value, commit: bool = False):
     try:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
-        conn.commit()
-    except Exception as e:
+        if commit:
+            conn.commit()
+    except sqlite3.Error as e:
         print(f"Error setting {key}: {e}")
 
 
@@ -655,14 +848,26 @@ def get_theme_version():
         return get_setting(conn, "theme_version", "1")
 
 
+THEME_DEFAULT_COLORS: dict[str, str] = {
+    "bg": "#14161b",
+    "bg_elevated": "#1c1f26",
+    "bg_card": "#21242c",
+    "border": "#2f333d",
+    "text": "#e6e6e6",
+    "text_dim": "#9aa0ab",
+    "accent": "#5b8cff",
+}
+
 def get_active_theme_config(conn):
     active_theme = get_setting(conn, "active_theme", "default")
     custom_json = get_setting(conn, "theme_custom_colors", "")
-    colors = dict(THEME_MAP["default"]["colors"])
+    colors = dict(THEME_DEFAULT_COLORS)
 
     if active_theme in THEME_MAP:
-        colors = dict(THEME_MAP[active_theme]["colors"])
-        theme_name = THEME_MAP[active_theme]["name"]
+        preset_colors = THEME_MAP[active_theme]["colors"]
+        if isinstance(preset_colors, dict):
+            colors = {k: _normalize_hex(preset_colors.get(k), THEME_DEFAULT_COLORS[k]) for k in THEME_DEFAULT_COLORS}
+        theme_name = str(THEME_MAP[active_theme]["name"])
     elif active_theme.startswith("custom_"):
         try:
             db_id = int(active_theme.removeprefix("custom_"))
@@ -670,29 +875,30 @@ def get_active_theme_config(conn):
             if row:
                 theme_name = row["name"]
                 user_colors = json.loads(row["colors_json"])
-                for k in ["bg", "bg_elevated", "bg_card", "border", "text", "text_dim", "accent"]:
-                    if k in user_colors and user_colors[k]:
-                        colors[k] = user_colors[k]
+                if isinstance(user_colors, dict):
+                    for k, default_hex in THEME_DEFAULT_COLORS.items():
+                        if user_colors.get(k):
+                            colors[k] = _normalize_hex(user_colors[k], default_hex)
             else:
                 active_theme = "default"
-                theme_name = THEME_MAP["default"]["name"]
-        except Exception:
+                theme_name = str(THEME_MAP["default"]["name"])
+        except (ValueError, json.JSONDecodeError, sqlite3.Error):
             active_theme = "default"
-            theme_name = THEME_MAP["default"]["name"]
+            theme_name = str(THEME_MAP["default"]["name"])
     elif active_theme == "custom":
         theme_name = "Custom Theme"
         if custom_json:
             try:
                 user_colors = json.loads(custom_json)
                 if isinstance(user_colors, dict):
-                    for k in ["bg", "bg_elevated", "bg_card", "border", "text", "text_dim", "accent"]:
-                        if k in user_colors and user_colors[k]:
-                            colors[k] = user_colors[k]
-            except Exception:
+                    for k, default_hex in THEME_DEFAULT_COLORS.items():
+                        if user_colors.get(k):
+                            colors[k] = _normalize_hex(user_colors[k], default_hex)
+            except (json.JSONDecodeError, TypeError):
                 pass
     else:
         active_theme = "default"
-        theme_name = THEME_MAP["default"]["name"]
+        theme_name = str(THEME_MAP["default"]["name"])
 
     return {
         "active_theme": active_theme,
@@ -740,6 +946,7 @@ templates.env.filters["hex_to_rgba"] = hex_to_rgba
 
 def init_db():
     with closing(get_db()) as conn, conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -806,7 +1013,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 url TEXT NOT NULL UNIQUE,
-                category TEXT NOT NULL DEFAULT 'computing',
+                category TEXT NOT NULL DEFAULT 'Computing',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_fetched TEXT,
                 last_error TEXT
@@ -832,7 +1039,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS articles (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feed_id INTEGER NOT NULL,
-                guid TEXT NOT NULL UNIQUE,
+                guid TEXT NOT NULL,
                 title TEXT NOT NULL,
                 link TEXT NOT NULL,
                 summary TEXT,
@@ -840,21 +1047,59 @@ def init_db():
                 published TEXT,
                 fetched_at TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'unread',
+                is_bookmarked INTEGER NOT NULL DEFAULT 0,
+                content TEXT,
+                read_at TEXT,
+                UNIQUE(feed_id, guid),
                 FOREIGN KEY(feed_id) REFERENCES feeds(id)
             )
         """)
         try:
             conn.execute("ALTER TABLE articles ADD COLUMN is_bookmarked INTEGER NOT NULL DEFAULT 0")
-        except Exception:
+        except sqlite3.OperationalError:
             pass
         try:
             conn.execute("ALTER TABLE articles ADD COLUMN content TEXT")
-        except Exception:
+        except sqlite3.OperationalError:
             pass
         try:
             conn.execute("ALTER TABLE articles ADD COLUMN read_at TEXT")
-        except Exception:
+        except sqlite3.OperationalError:
             pass
+        # Migrate legacy global UNIQUE(guid) to per-feed UNIQUE(feed_id, guid)
+        art_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='articles'").fetchone()
+        art_ddl_norm = re.sub(r"\s+", "", (art_ddl_row["sql"] if art_ddl_row else "").lower())
+        if "unique(feed_id,guid)" not in art_ddl_norm:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.execute("""
+                CREATE TABLE articles_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feed_id INTEGER NOT NULL,
+                    guid TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    link TEXT NOT NULL,
+                    summary TEXT,
+                    image_url TEXT,
+                    published TEXT,
+                    fetched_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unread',
+                    is_bookmarked INTEGER NOT NULL DEFAULT 0,
+                    content TEXT,
+                    read_at TEXT,
+                    UNIQUE(feed_id, guid),
+                    FOREIGN KEY(feed_id) REFERENCES feeds(id)
+                )
+            """)
+            conn.execute("""
+                INSERT OR IGNORE INTO articles_new
+                (id, feed_id, guid, title, link, summary, image_url, published, fetched_at, status, is_bookmarked, content, read_at)
+                SELECT id, feed_id, guid, title, link, summary, image_url, published, fetched_at, status,
+                       COALESCE(is_bookmarked, 0), content, read_at
+                FROM articles
+            """)
+            conn.execute("DROP TABLE articles")
+            conn.execute("ALTER TABLE articles_new RENAME TO articles")
+            conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_bookmarked ON articles(is_bookmarked)")
@@ -948,10 +1193,11 @@ def clean_summary(entry, max_len=500):
     text = ""
     if "summary" in entry:
         text = entry.get("summary") or ""
-    elif "content" in entry and entry.get("content"):
+    elif entry.get("content"):
         text = entry.get("content")[0].get("value", "")
     text = _unescape_entities(text)
-    text = re.sub(r"<[^>]+>", " ", text)  # strip html tags
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)  # strip remaining html tags
     text = _unescape_entities(text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_len:
@@ -961,6 +1207,12 @@ def clean_summary(entry, max_len=500):
 
 def _download_and_parse_feed(feed_dict: dict, use_cache: bool = True) -> dict:
     """Download and parse a single RSS/Atom feed without touching SQLite."""
+    feed_url = str(feed_dict.get("url") or "").strip()
+    if not _validate_public_http_url(feed_url):
+        err_msg = "Blocked disallowed or non-public feed URL"
+        print(f"Error fetching {feed_dict['name']}: {err_msg}", flush=True)
+        return {"feed_id": feed_dict["id"], "feed_name": feed_dict["name"], "error_only": True, "err_msg": err_msg}
+
     headers = dict(FEED_REQUEST_HEADERS)
     if use_cache:
         if feed_dict.get("etag"):
@@ -968,10 +1220,14 @@ def _download_and_parse_feed(feed_dict: dict, use_cache: bool = True) -> dict:
         if feed_dict.get("last_modified"):
             headers["If-Modified-Since"] = feed_dict["last_modified"]
 
-    req = urllib.request.Request(feed_dict["url"], headers=headers)
+    req = urllib.request.Request(feed_url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw_content = resp.read()
+        with _SAFE_URL_OPENER.open(req, timeout=15) as resp:
+            raw_content = resp.read(_MAX_FEED_BYTES + 1)
+            if len(raw_content) > _MAX_FEED_BYTES:
+                err_msg = f"Feed response exceeded {_MAX_FEED_BYTES // (1024 * 1024)} MiB limit"
+                print(f"Error fetching {feed_dict['name']}: {err_msg}", flush=True)
+                return {"feed_id": feed_dict["id"], "feed_name": feed_dict["name"], "error_only": True, "err_msg": err_msg}
             new_etag = resp.headers.get("ETag")
             new_last_modified = resp.headers.get("Last-Modified")
     except urllib.error.HTTPError as e:
@@ -989,7 +1245,7 @@ def _download_and_parse_feed(feed_dict: dict, use_cache: bool = True) -> dict:
         err_msg = str(e)[:120]
         print(f"Error fetching {feed_dict['name']}: {e}", flush=True)
         return {"feed_id": feed_dict["id"], "feed_name": feed_dict["name"], "error_only": True, "err_msg": err_msg}
-    except Exception as e:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         err_msg = str(e)[:120]
         print(f"Error fetching {feed_dict['name']}: {e}", flush=True)
         return {"feed_id": feed_dict["id"], "feed_name": feed_dict["name"], "error_only": True, "err_msg": err_msg}
@@ -1004,11 +1260,12 @@ def _download_and_parse_feed(feed_dict: dict, use_cache: bool = True) -> dict:
     prepared_entries = []
     for entry in raw_entries:
         title = _decode_title(entry.get("title", "(no title)"))
-        guid = entry.get("id") or entry.get("link")
+        raw_link = entry.get("link", "")
+        link = _safe_http_url(raw_link)
+        guid = entry.get("id") or link or raw_link
         if not guid:
             guid = hashlib.sha256(title.encode()).hexdigest()
         published = entry.get("published") or entry.get("updated") or ""
-        link = entry.get("link", "")
         summary = clean_summary(entry)
         prepared_entries.append((guid, title, link, summary, published))
 
@@ -1027,7 +1284,7 @@ def _download_and_parse_feed(feed_dict: dict, use_cache: bool = True) -> dict:
 
 def _save_feed_result(conn, result: dict) -> int:
     """Persist a parsed feed download result into SQLite and return new article count."""
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     feed_id = result["feed_id"]
     feed_name = result["feed_name"]
 
@@ -1046,10 +1303,17 @@ def _save_feed_result(conn, result: dict) -> int:
         print(f"Fetched '{feed_name}': 304 Not Modified", flush=True)
         return 0
 
-    conn.execute(
-        "UPDATE feeds SET last_fetched = ?, last_error = ?, etag = ?, last_modified = ? WHERE id = ?",
-        (now_iso, result["err_msg"], result.get("etag"), result.get("last_modified"), feed_id)
-    )
+    if result.get("err_msg"):
+        # Do not cache ETag/Last-Modified for broken/unparseable responses
+        conn.execute(
+            "UPDATE feeds SET last_fetched = ?, last_error = ? WHERE id = ?",
+            (now_iso, result["err_msg"], feed_id)
+        )
+    else:
+        conn.execute(
+            "UPDATE feeds SET last_fetched = ?, last_error = NULL, etag = ?, last_modified = ? WHERE id = ?",
+            (now_iso, result.get("etag"), result.get("last_modified"), feed_id)
+        )
 
     entries = result["entries"]
     if not entries:
@@ -1170,27 +1434,14 @@ def background_refresher():
         except Exception as e:
             print(f"Background refresh error: {e}", flush=True)
 
-        # Determine interval dynamically from settings (default 30 minutes)
+        # Determine interval dynamically from settings (default 30 minutes, clamped to 1..1440)
         with closing(get_db()) as conn:
-            try:
-                interval_min = int(get_setting(conn, "refresh_interval", "30"))
-                if interval_min < 1:
-                    interval_min = 1
-            except Exception:
-                interval_min = 30
+            interval_min = _safe_int(get_setting(conn, "refresh_interval", "30"), default=30, min_val=1, max_val=1440)
 
         # Wait for the configured interval, waking up immediately if changed in UI
         target_seconds = interval_min * 60
         _refresh_interval_event.wait(timeout=target_seconds)
         _refresh_interval_event.clear()
-
-
-@app.on_event("startup")
-def startup():
-    init_db()
-    cleanup_old_articles()
-    t = threading.Thread(target=background_refresher, daemon=True)
-    t.start()
 
 
 def query_articles(
@@ -1203,9 +1454,12 @@ def query_articles(
     history=False,
     offset=0,
     limit=60,
-    cursor_ts: Optional[str] = None,
-    cursor_id: Optional[int] = None,
+    cursor_ts: str | None = None,
+    cursor_id: int | None = None,
 ):
+    safe_limit = _safe_int(limit, default=60, min_val=1, max_val=200)
+    safe_offset = _safe_int(offset, default=0, min_val=0)
+
     params = []
     where_clauses = ["1=1"]
 
@@ -1216,14 +1470,14 @@ def query_articles(
     if unread_only:
         where_clauses.append("articles.status = 'unread'")
     if category != "all":
-        where_clauses.append("feeds.category = ?")
+        where_clauses.append("LOWER(feeds.category) = LOWER(?)")
         params.append(category)
     if source != "all":
         where_clauses.append("feeds.id = ?")
         params.append(source)
     if q and q.strip():
-        search_term = f"%{q.strip()}%"
-        where_clauses.append("(articles.title LIKE ? OR articles.summary LIKE ?)")
+        search_term = f"%{_escape_like(q.strip())}%"
+        where_clauses.append(r"(articles.title LIKE ? ESCAPE '\' OR articles.summary LIKE ? ESCAPE '\')")
         params.extend([search_term, search_term])
 
     ts_col = "articles.read_at" if history else "articles.fetched_at"
@@ -1249,13 +1503,13 @@ def query_articles(
         ORDER BY {order_clause}
         LIMIT ?{offset_sql}
     """
-    params.append(limit + 1)
+    params.append(safe_limit + 1)
     if not use_cursor:
-        params.append(offset)
+        params.append(safe_offset)
     rows = conn.execute(query, params).fetchall()
 
-    has_more = len(rows) > limit
-    articles = rows[:limit]
+    has_more = len(rows) > safe_limit
+    articles = rows[:safe_limit]
     return articles, has_more
 
 
@@ -1274,11 +1528,11 @@ def index(request: Request, category: str = "all", source: str = "all", q: str =
         feeds = conn.execute("SELECT * FROM feeds ORDER BY category, name").fetchall()
         categories = get_categories(conn)
         colored_borders = get_setting(conn, "colored_borders") == "1"
-        border_opacity = float(get_setting(conn, "border_opacity", "0.5"))
-        border_size = int(get_setting(conn, "border_size", "3"))
+        border_opacity = _safe_float(get_setting(conn, "border_opacity", "0.5"), default=0.5, min_val=0.0, max_val=1.0)
+        border_size = _safe_int(get_setting(conn, "border_size", "3"), default=3, min_val=0, max_val=12)
         three_row_scroll = get_setting(conn, "three_row_scroll", "1") == "1"
         open_in_new_tab = get_setting(conn, "open_in_new_tab", "1") == "1"
-        step_scroll_rows = int(get_setting(conn, "step_scroll_rows", "3"))
+        step_scroll_rows = _safe_int(get_setting(conn, "step_scroll_rows", "3"), default=3, min_val=1, max_val=10)
         anim_cascade = get_setting(conn, "anim_cascade", "1") == "1"
         card_compact = get_setting(conn, "card_compact", "0") == "1"
         show_github_btn = get_setting(conn, "show_github_btn", "1") == "1"
@@ -1340,34 +1594,37 @@ def api_articles(
     offset: int = 0,
     limit: int = 60,
     cursor_ts: str = "",
-    cursor_id: Optional[int] = None,
+    cursor_id: int | None = None,
 ):
+    safe_limit = _safe_int(limit, default=60, min_val=1, max_val=200)
+    safe_offset = _safe_int(offset, default=0, min_val=0)
     with closing(get_db()) as conn:
         rows, has_more = query_articles(
             conn, category=category, source=source, q=q,
             bookmarked=bool(bookmarked), unread_only=bool(unread),
             history=bool(history),
-            offset=offset, limit=limit,
+            offset=safe_offset, limit=safe_limit,
             cursor_ts=cursor_ts or None, cursor_id=cursor_id
         )
-        border_opacity = float(get_setting(conn, "border_opacity", "0.5"))
+        border_opacity = _safe_float(get_setting(conn, "border_opacity", "0.5"), default=0.5, min_val=0.0, max_val=1.0)
         items = []
         for r in rows:
-            read_at_val = r["read_at"] if "read_at" in r.keys() else None
+            read_at_val = r["read_at"]
+            safe_link = _safe_http_url(r["link"])
             items.append({
                 "id": r["id"],
                 "title": r["title"],
-                "link": r["link"],
+                "link": safe_link,
                 "summary": r["summary"],
                 "published_formatted": format_date(r["published"]),
                 "fetched_at_minutes": format_fetched_minutes(r["fetched_at"]),
-                "domain": extract_domain(r["link"]),
+                "domain": extract_domain(safe_link),
                 "feed_name": r["feed_name"],
                 "feed_category": r["feed_category"],
                 "feed_category_title": r["feed_category"] or "",
                 "feed_category_css": to_css_class(r["feed_category"] or ""),
-                "category_color": r["category_color"] or "#888888",
-                "category_border_color": hex_to_rgba(r["category_color"] or "#888888", border_opacity),
+                "category_color": _normalize_hex(r["category_color"], default="#888888"),
+                "category_border_color": hex_to_rgba(_normalize_hex(r["category_color"], default="#888888"), border_opacity),
                 "status": r["status"],
                 "is_bookmarked": bool(r["is_bookmarked"]),
                 "read_at": read_at_val,
@@ -1380,7 +1637,7 @@ def api_articles(
 
     return JSONResponse({
         "articles": items,
-        "offset": offset + len(items),
+        "offset": safe_offset + len(items),
         "next_cursor_ts": next_cursor_ts or "",
         "next_cursor_id": next_cursor_id,
         "has_more": has_more
@@ -1400,7 +1657,8 @@ def toggle_bookmark(article_id: int):
 
 @app.get("/api/logs")
 def get_logs_api(limit: int = 300, q: str = ""):
-    entries = log_buffer.get_logs(limit=limit, search=q)
+    safe_limit = _safe_int(limit, default=300, min_val=1, max_val=1000)
+    entries = log_buffer.get_logs(limit=safe_limit, search=q)
     return JSONResponse({
         "logs": entries,
         "total": len(log_buffer.buffer)
@@ -1430,9 +1688,9 @@ def check_update_api(force: int = 0):
 def apply_self_update(target_tag: str = "") -> dict:
     """
     Dual-mode updater:
-    1. If .git directory exists, run git pull --ff-only.
-    2. Otherwise, download release archive via HTTPS and extract safely into BUNDLE_DIR,
-       explicitly preserving user database files, uploads, and data directories.
+    1. If .git directory exists, require a clean working tree and run git pull --ff-only.
+    2. Otherwise, download the exact release tag archive via HTTPS and extract safely
+       into BUNDLE_DIR, preserving user database files, uploads, and data directories.
     """
     git_dir = None
     if (BUNDLE_DIR / ".git").is_dir():
@@ -1443,36 +1701,25 @@ def apply_self_update(target_tag: str = "") -> dict:
     if git_dir:
         status_check = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
-            cwd=git_dir, capture_output=True, text=True
+            cwd=git_dir, capture_output=True, text=True, check=False
         )
+        if status_check.returncode != 0:
+            err_msg = status_check.stderr.strip() or status_check.stdout.strip()
+            raise RuntimeError(f"Git status check failed: {err_msg}")
         if status_check.stdout.strip():
-            new_ver = target_tag.lstrip("v") if target_tag else APP_VERSION.lstrip("v")
-            main_file = Path(__file__).resolve()
-            with open(main_file, "r") as f:
-                content = f.read()
-            content = re.sub(r'APP_VERSION = "[^"]+"', f'APP_VERSION = "v{new_ver}"', content, count=1)
-            with open(main_file, "w") as f:
-                f.write(content)
-            time.sleep(1.0)
-            return {"mode": "git-dev", "message": f"Updated to v{new_ver} (development mode)", "tag": f"v{new_ver}"}
+            raise RuntimeError(
+                "Cannot auto-update while tracked files have uncommitted changes. Commit or stash your changes first."
+            )
 
-        cmd = ["git", "pull", "--ff-only"]
-        res = subprocess.run(cmd, cwd=git_dir, capture_output=True, text=True)
+        res = subprocess.run(
+            ["git", "pull", "--ff-only"],
+            cwd=git_dir, capture_output=True, text=True, check=False
+        )
         if res.returncode != 0:
-            # Fast-forward failed (e.g. upstream history was squashed, amended, or rebased)
-            # Since working tree is verified clean, safely fetch and reset to remote branch
-            fetch_res = subprocess.run(["git", "fetch", "--prune", "--tags", "origin"], cwd=git_dir, capture_output=True, text=True)
-            if fetch_res.returncode == 0:
-                branch_res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=git_dir, capture_output=True, text=True)
-                branch = branch_res.stdout.strip() or "main"
-                if branch == "HEAD":
-                    branch = "main"
-                reset_res = subprocess.run(["git", "reset", "--hard", f"origin/{branch}"], cwd=git_dir, capture_output=True, text=True)
-                if reset_res.returncode == 0:
-                    return {"mode": "git-reset", "message": f"Updated via git reset to origin/{branch}", "tag": target_tag or "latest"}
-
             err_msg = res.stderr.strip() or res.stdout.strip()
-            raise RuntimeError(f"Git pull failed: {err_msg}")
+            raise RuntimeError(
+                f"Fast-forward git pull failed (local history may have diverged). Update manually: {err_msg}"
+            )
         return {"mode": "git", "message": "Updated via git pull", "tag": target_tag or "latest"}
 
     # Standalone archive download
@@ -1482,7 +1729,12 @@ def apply_self_update(target_tag: str = "") -> dict:
         if not target_tag:
             raise RuntimeError("Could not determine latest release tag from GitHub.")
 
-    clean_tag = target_tag if target_tag.startswith("v") else f"v{target_tag}"
+    clean_tag = target_tag.strip()
+    if not clean_tag.startswith("v"):
+        clean_tag = f"v{clean_tag}"
+    if not _ALLOWED_RELEASE_TAG_RE.match(clean_tag):
+        raise RuntimeError(f"Invalid release tag format: {clean_tag}")
+
     archive_url = f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{clean_tag}.tar.gz"
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1497,14 +1749,8 @@ def apply_self_update(target_tag: str = "") -> dict:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp, open(archive_file, "wb") as f_out:
                 shutil.copyfileobj(resp, f_out)
-        except Exception:
-            fallback_url = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz"
-            req_fb = urllib.request.Request(
-                fallback_url,
-                headers={"User-Agent": f"NewsCurator-SelfUpdater/{APP_VERSION}"},
-            )
-            with urllib.request.urlopen(req_fb, timeout=30) as resp, open(archive_file, "wb") as f_out:
-                shutil.copyfileobj(resp, f_out)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to download release archive {clean_tag}: {exc}") from exc
 
         with tarfile.open(archive_file, "r:gz") as tar:
             if hasattr(tarfile, "data_filter"):
@@ -1548,14 +1794,17 @@ def trigger_server_restart():
         try:
             with closing(get_db()) as conn:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        except Exception:
+        except sqlite3.Error:
             pass
         finally:
             if acquired:
                 _refresh_lock.release()
+        sys.stdout.flush()
+        sys.stderr.flush()
         try:
+            # os.execv keeps the same PID so systemd Restart=on-failure stays healthy
             os.execv(sys.executable, [sys.executable] + sys.argv)
-        except Exception as e:
+        except OSError as e:
             print(f"[{get_local_now_str()}] In-process restart error: {e}. Exiting for service restart...", flush=True)
             sys.exit(1)
 
@@ -1590,21 +1839,25 @@ async def set_status(request: Request, article_id: int):
     if "application/json" in content_type:
         try:
             data = await request.json()
-            status = data.get("status", "read")
-            redirect_to = data.get("redirect_to", "/")
-        except Exception:
+            if isinstance(data, dict):
+                status = str(data.get("status", "read"))
+                redirect_to = str(data.get("redirect_to", "/"))
+        except (ValueError, TypeError):
             pass
     else:
         try:
             form = await request.form()
-            status = form.get("status", "read")
-            redirect_to = form.get("redirect_to", "/")
-        except Exception:
+            status = _form_str(form, "status", "read")
+            redirect_to = _form_str(form, "redirect_to", "/")
+        except (ValueError, TypeError):
             pass
+
+    if status not in ("read", "unread"):
+        return JSONResponse({"success": False, "detail": "Invalid status"}, status_code=400)
 
     with closing(get_db()) as conn, conn:
         if status == "read":
-            now_str = datetime.now(timezone.utc).isoformat()
+            now_str = datetime.now(UTC).isoformat()
             conn.execute("UPDATE articles SET status = ?, read_at = ? WHERE id = ?", (status, now_str, article_id))
         else:
             conn.execute("UPDATE articles SET status = ?, read_at = NULL WHERE id = ?", (status, article_id))
@@ -1622,7 +1875,7 @@ def toggle_status(article_id: int):
         if row is not None:
             new_status = "unread" if row["status"] == "read" else "read"
             if new_status == "read":
-                now_str = datetime.now(timezone.utc).isoformat()
+                now_str = datetime.now(UTC).isoformat()
                 conn.execute("UPDATE articles SET status = ?, read_at = ? WHERE id = ?", (new_status, now_str, article_id))
             else:
                 conn.execute("UPDATE articles SET status = ?, read_at = NULL WHERE id = ?", (new_status, article_id))
@@ -1631,11 +1884,7 @@ def toggle_status(article_id: int):
 
 
 def _is_valid_feed_url(url: str) -> bool:
-    try:
-        parsed = urlsplit((url or "").strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
-        return False
+    return _validate_public_http_url(url)
 
 
 @app.post("/refresh")
@@ -1651,6 +1900,7 @@ def add_feed(name: str = Form(...), url: str = Form(...), category: str = Form(.
     clean_url = url.strip()
     if not clean_name or not _is_valid_feed_url(clean_url):
         return RedirectResponse("/feeds", status_code=303)
+    feed_dict = None
     with closing(get_db()) as conn, conn:
         conn.execute(
             "INSERT OR IGNORE INTO feeds (name, url, category) VALUES (?, ?, ?)",
@@ -1658,7 +1908,11 @@ def add_feed(name: str = Form(...), url: str = Form(...), category: str = Form(.
         )
         feed = conn.execute("SELECT * FROM feeds WHERE url = ?", (clean_url,)).fetchone()
         if feed:
-            fetch_feed(conn, feed)
+            feed_dict = dict(feed)
+    if feed_dict:
+        result = _download_and_parse_feed(feed_dict, use_cache=False)
+        with closing(get_db()) as conn, conn:
+            _save_feed_result(conn, result)
     return RedirectResponse("/feeds", status_code=303)
 
 
@@ -1688,18 +1942,28 @@ def edit_feed(feed_id: int, name: str = Form(...), url: str = Form(...), categor
     clean_url = url.strip()
     if not clean_name or not _is_valid_feed_url(clean_url):
         return RedirectResponse("/feeds", status_code=303)
+    feed_to_fetch = None
     with closing(get_db()) as conn, conn:
         old_feed = conn.execute("SELECT url FROM feeds WHERE id = ?", (feed_id,)).fetchone()
-        url_changed = old_feed and old_feed["url"] != clean_url
-        conn.execute(
-            "UPDATE feeds SET name = ?, url = ?, category = ? WHERE id = ?",
-            (clean_name, clean_url, category.strip(), feed_id),
-        )
+        if not old_feed:
+            return RedirectResponse("/feeds", status_code=303)
+        url_changed = old_feed["url"] != clean_url
+        try:
+            conn.execute(
+                "UPDATE feeds SET name = ?, url = ?, category = ? WHERE id = ?",
+                (clean_name, clean_url, category.strip(), feed_id),
+            )
+        except sqlite3.IntegrityError:
+            return RedirectResponse("/feeds", status_code=303)
         if url_changed:
             conn.execute("UPDATE feeds SET etag = NULL, last_modified = NULL WHERE id = ?", (feed_id,))
             feed = conn.execute("SELECT * FROM feeds WHERE id = ?", (feed_id,)).fetchone()
             if feed:
-                fetch_feed(conn, feed)
+                feed_to_fetch = dict(feed)
+    if feed_to_fetch:
+        result = _download_and_parse_feed(feed_to_fetch, use_cache=False)
+        with closing(get_db()) as conn, conn:
+            _save_feed_result(conn, result)
     return RedirectResponse("/feeds", status_code=303)
 
 
@@ -1716,8 +1980,8 @@ def compute_feed_health(feed_dict):
     try:
         dt = datetime.fromisoformat(last_article)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if (datetime.now(timezone.utc) - dt).days > 14:
+            dt = dt.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - dt).days > 14:
             return "idle", "Idle: No new articles in over 14 days"
     except Exception:
         pass
@@ -1743,8 +2007,8 @@ def feeds_page(request: Request):
             feeds.append(d)
         categories = get_categories(conn)
         colored_borders = get_setting(conn, "colored_borders") == "1"
-        border_opacity = float(get_setting(conn, "border_opacity", "0.5"))
-        border_size = int(get_setting(conn, "border_size", "3"))
+        border_opacity = _safe_float(get_setting(conn, "border_opacity", "0.5"), default=0.5, min_val=0.0, max_val=1.0)
+        border_size = _safe_int(get_setting(conn, "border_size", "3"), default=3, min_val=0, max_val=12)
         retention_days = get_setting(conn, "retention_days", "14")
         history_retention_days = get_setting(conn, "history_retention_days", "30")
         refresh_interval = get_setting(conn, "refresh_interval", "30")
@@ -1805,17 +2069,33 @@ def feeds_page(request: Request):
     })
 
 
+def _is_allowed_favicon(conn, fav_path: str) -> bool:
+    if not fav_path or not isinstance(fav_path, str):
+        return False
+    preset_paths = {p["path"] for p in PRESET_FAVICONS}
+    if fav_path in preset_paths:
+        return True
+    row = conn.execute("SELECT 1 FROM custom_favicons WHERE path = ?", (fav_path,)).fetchone()
+    return row is not None
+
+
 @app.get("/favicon.ico")
 def favicon_ico():
+    default_fav = "/static/favicons/newspaper.svg"
     with closing(get_db()) as conn:
-        fav = get_setting(conn, "favicon", "/static/favicons/newspaper.svg")
-    return RedirectResponse(url=fav, status_code=302)
+        fav = get_setting(conn, "favicon", default_fav)
+        if not _is_allowed_favicon(conn, fav):
+            fav = default_fav
+    return RedirectResponse(url=safe_redirect_url(fav, default=default_fav), status_code=302)
 
 
 @app.post("/settings/update-favicon")
 def update_favicon(favicon: str = Form(...)):
+    cleaned = favicon.strip()
     with closing(get_db()) as conn, conn:
-        set_setting(conn, "favicon", favicon)
+        if not _is_allowed_favicon(conn, cleaned):
+            return RedirectResponse("/feeds", status_code=303)
+        set_setting(conn, "favicon", cleaned)
         set_setting(conn, "favicon_version", str(int(time.time())))
     return RedirectResponse("/feeds", status_code=303)
 
@@ -1835,17 +2115,22 @@ def _svg_local_name(tag: str) -> str:
 
 
 def _is_safe_svg_attr(attr_name: str, attr_val: str) -> bool:
-    """Validate SVG attribute name and value to strip event handlers and script URIs."""
+    """Validate SVG attribute name and value to strip event handlers and unsafe URIs."""
     local_attr = _svg_local_name(attr_name)
     if local_attr.startswith("on"):
         return False
     compact_val = "".join(attr_val.lower().split())
     if local_attr in ("href", "src"):
         return compact_val.startswith("#")
-    if "javascript:" in compact_val or "vbscript:" in compact_val or "data:text/html" in compact_val:
+    if "javascript:" in compact_val or "vbscript:" in compact_val or "data:" in compact_val:
         return False
-    if local_attr == "style" and ("expression(" in compact_val or "@import" in compact_val or "url(http" in compact_val):
-        return False
+    if local_attr == "style":
+        if "expression(" in compact_val or "@import" in compact_val:
+            return False
+        for m in re.finditer(r"url\(([^)]*)\)", compact_val):
+            target = m.group(1).strip().strip("\"'")
+            if not target.startswith("#"):
+                return False
     return True
 
 
@@ -1882,8 +2167,29 @@ def _sanitize_svg(content: bytes) -> bytes:
     return ET.tostring(root, encoding="utf-8", xml_declaration=False)
 
 
+def _persist_favicon_upload(dest_path: Path, content: bytes, title: str, fav_url: str, timestamp: int) -> None:
+    """Write validated favicon bytes to disk and record it in SQLite atomically."""
+    resolved_upload_dir = UPLOAD_DIR.resolve()
+    resolved_dest = dest_path.resolve()
+    if not resolved_dest.is_relative_to(resolved_upload_dir):
+        raise ValueError("Invalid favicon destination path")
+    resolved_dest.write_bytes(content)
+    try:
+        with closing(get_db()) as conn, conn:
+            conn.execute(
+                "INSERT INTO custom_favicons (title, path, created_at) VALUES (?, ?, ?)",
+                (title, fav_url, datetime.now(UTC).isoformat())
+            )
+            set_setting(conn, "favicon", fav_url)
+            set_setting(conn, "favicon_version", str(timestamp))
+    except Exception:
+        if resolved_dest.exists():
+            resolved_dest.unlink()
+        raise
+
+
 @app.post("/settings/upload-favicon")
-async def upload_favicon(file: UploadFile = File(...)):
+async def upload_favicon(file: Annotated[UploadFile, File(...)]):
     if not file.filename:
         return RedirectResponse("/feeds", status_code=303)
 
@@ -1891,31 +2197,36 @@ async def upload_favicon(file: UploadFile = File(...)):
     if ext not in [".ico", ".png", ".svg", ".jpg", ".jpeg", ".webp"]:
         return RedirectResponse("/feeds", status_code=303)
 
+    # Read with strict size cap to avoid unbounded memory/disk usage
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > _MAX_FAVICON_BYTES:
+            return RedirectResponse("/feeds", status_code=303)
+        chunks.append(chunk)
+    content = b"".join(chunks)
+    if not content:
+        return RedirectResponse("/feeds", status_code=303)
+
+    if ext == ".svg":
+        try:
+            content = _sanitize_svg(content)
+        except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError):
+            return RedirectResponse("/feeds", status_code=303)
+
     raw_stem = Path(file.filename).stem.replace("_", " ").replace("-", " ").strip()
     title = raw_stem.title()[:18] if raw_stem else "Custom Icon"
 
     timestamp = int(time.time())
     dest_filename = f"fav_{timestamp}_{uuid.uuid4().hex[:6]}{ext}"
     dest_path = UPLOAD_DIR / dest_filename
-
-    content = await file.read()
-    if ext == ".svg":
-        try:
-            content = _sanitize_svg(content)
-        except Exception:
-            return RedirectResponse("/feeds", status_code=303)
-    with open(dest_path, "wb") as f:
-        f.write(content)
-
     fav_url = f"/static/favicons/uploads/{dest_filename}"
-    with closing(get_db()) as conn, conn:
-        conn.execute(
-            "INSERT INTO custom_favicons (title, path, created_at) VALUES (?, ?, ?)",
-            (title, fav_url, datetime.now(timezone.utc).isoformat())
-        )
-        set_setting(conn, "favicon", fav_url)
-        set_setting(conn, "favicon_version", str(timestamp))
 
+    await asyncio.to_thread(_persist_favicon_upload, dest_path, content, title, fav_url, timestamp)
     return RedirectResponse("/feeds", status_code=303)
 
 
@@ -1931,14 +2242,14 @@ def delete_favicon(favicon_id: int):
 
             try:
                 filename = Path(row["path"]).name
-                file_path = UPLOAD_DIR / filename
-                if file_path.exists():
+                file_path = (UPLOAD_DIR / filename).resolve()
+                if file_path.is_relative_to(UPLOAD_DIR.resolve()) and file_path.exists():
                     file_path.unlink()
                 rel_path = row["path"].lstrip("/")
-                legacy_file = BUNDLE_DIR / rel_path
-                if legacy_file.exists():
+                legacy_file = (BUNDLE_DIR / rel_path).resolve()
+                if legacy_file.is_relative_to(BUNDLE_DIR.resolve()) and legacy_file.exists():
                     legacy_file.unlink()
-            except Exception as e:
+            except OSError as e:
                 print(f"Error removing favicon file: {e}")
 
             conn.execute("DELETE FROM custom_favicons WHERE id = ?", (favicon_id,))
@@ -1949,19 +2260,12 @@ def delete_favicon(favicon_id: int):
 async def update_borders(request: Request):
     form = await request.form()
     colored_borders = "1" if "colored_borders" in form else "0"
-    try:
-        opacity_val = max(0.0, min(1.0, float(form.get("border_opacity", "0.5"))))
-    except Exception:
-        opacity_val = 0.5
-    try:
-        size_val = max(0, min(12, int(form.get("border_size", "3"))))
-    except Exception:
-        size_val = 3
+    opacity_val = _safe_float(_form_str(form, "border_opacity", "0.5"), default=0.5, min_val=0.0, max_val=1.0)
+    size_val = _safe_int(_form_str(form, "border_size", "3"), default=3, min_val=0, max_val=12)
     with closing(get_db()) as conn, conn:
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('colored_borders', ?)", (colored_borders,))
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('border_opacity', ?)", (f"{opacity_val:.1f}",))
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('border_size', ?)", (str(size_val),))
-        conn.commit()
+        set_setting(conn, "colored_borders", colored_borders)
+        set_setting(conn, "border_opacity", f"{opacity_val:.1f}")
+        set_setting(conn, "border_size", str(size_val))
     return RedirectResponse("/feeds", status_code=303)
 
 
@@ -1991,10 +2295,9 @@ def update_history_retention(history_retention_days: str = Form(...)):
 
 @app.post("/settings/update-interval")
 def update_interval(refresh_interval: int = Form(...)):
-    if refresh_interval < 1:
-        refresh_interval = 1
+    clamped = max(1, min(1440, refresh_interval))
     with closing(get_db()) as conn, conn:
-        set_setting(conn, "refresh_interval", str(refresh_interval))
+        set_setting(conn, "refresh_interval", str(clamped))
     _refresh_interval_event.set()
     return RedirectResponse("/feeds", status_code=303)
 
@@ -2079,25 +2382,27 @@ async def update_check_updates(request: Request):
 @app.post("/settings/update-theme")
 async def update_theme(request: Request):
     form = await request.form()
-    theme_name = form.get("theme_name", "default").strip()
-    custom_name = form.get("theme_custom_name", "").strip()
+    theme_name = _form_str(form, "theme_name", "default").strip()
+    custom_name = _form_str(form, "theme_custom_name", "").strip()
     with closing(get_db()) as conn, conn:
-        custom_colors = {
-            "bg": form.get("theme_bg", "#14161b").strip(),
-            "bg_elevated": form.get("theme_bg_elevated", "#1c1f26").strip(),
-            "bg_card": form.get("theme_bg_card", "#21242c").strip(),
-            "border": form.get("theme_border", "#2f333d").strip(),
-            "text": form.get("theme_text", "#e6e6e6").strip(),
-            "text_dim": form.get("theme_text_dim", "#9aa0ab").strip(),
-            "accent": form.get("theme_accent", "#5b8cff").strip(),
+        raw_colors = {
+            "bg": _form_str(form, "theme_bg", "#14161b").strip(),
+            "bg_elevated": _form_str(form, "theme_bg_elevated", "#1c1f26").strip(),
+            "bg_card": _form_str(form, "theme_bg_card", "#21242c").strip(),
+            "border": _form_str(form, "theme_border", "#2f333d").strip(),
+            "text": _form_str(form, "theme_text", "#e6e6e6").strip(),
+            "text_dim": _form_str(form, "theme_text_dim", "#9aa0ab").strip(),
+            "accent": _form_str(form, "theme_accent", "#5b8cff").strip(),
         }
-        for k, val in custom_colors.items():
-            if not val.startswith("#") or len(val) not in (4, 7):
-                custom_colors[k] = THEME_MAP["default"]["colors"][k]
+        custom_colors = {
+            k: _normalize_hex(val, default=THEME_DEFAULT_COLORS[k])
+            for k, val in raw_colors.items()
+        }
 
+        theme_id = "default"
         if custom_name:
             colors_json = json.dumps(custom_colors)
-            now = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(UTC).isoformat()
             existing = conn.execute("SELECT id FROM custom_themes WHERE name = ?", (custom_name,)).fetchone()
             if existing:
                 conn.execute("UPDATE custom_themes SET colors_json = ?, created_at = ? WHERE id = ?", (colors_json, now, existing["id"]))
@@ -2108,34 +2413,46 @@ async def update_theme(request: Request):
             set_setting(conn, "active_theme", theme_id)
             set_setting(conn, "theme_custom_colors", colors_json)
         elif theme_name in THEME_MAP:
-            set_setting(conn, "active_theme", theme_name)
+            theme_id = theme_name
+            set_setting(conn, "active_theme", theme_id)
         elif theme_name.startswith("custom_"):
-            set_setting(conn, "active_theme", theme_name)
+            try:
+                db_id_check = int(theme_name.removeprefix("custom_"))
+                exists = conn.execute("SELECT 1 FROM custom_themes WHERE id = ?", (db_id_check,)).fetchone()
+            except ValueError:
+                exists = None
+            theme_id = theme_name if exists else "default"
+            set_setting(conn, "active_theme", theme_id)
         elif theme_name == "custom":
+            theme_id = "custom"
             set_setting(conn, "active_theme", "custom")
             set_setting(conn, "theme_custom_colors", json.dumps(custom_colors))
         else:
+            theme_id = "default"
             set_setting(conn, "active_theme", "default")
 
-        cur_v = int(get_setting(conn, "theme_version", "1"))
+        cur_v = _safe_int(get_setting(conn, "theme_version", "1"), default=1, min_val=1)
         new_v = str(cur_v + 1)
         set_setting(conn, "theme_version", new_v)
 
         if "application/json" in request.headers.get("accept", ""):
-            resp_theme_id = theme_id if custom_name else (theme_name if (theme_name in THEME_MAP or theme_name.startswith("custom_") or theme_name == "custom") else "default")
             if custom_name:
                 resp_theme_name = custom_name
                 resp_colors = custom_colors
-                resp_db_id = int(resp_theme_id.replace("custom_", ""))
-            elif resp_theme_id.startswith("custom_"):
-                db_id_val = int(resp_theme_id.replace("custom_", ""))
+                resp_db_id = int(theme_id.removeprefix("custom_"))
+            elif theme_id.startswith("custom_"):
+                db_id_val = int(theme_id.removeprefix("custom_"))
                 row = conn.execute("SELECT name, colors_json FROM custom_themes WHERE id = ?", (db_id_val,)).fetchone()
-                resp_theme_name = row["name"] if row else resp_theme_id
-                resp_colors = json.loads(row["colors_json"]) if (row and row["colors_json"]) else custom_colors
+                resp_theme_name = row["name"] if row else theme_id
+                try:
+                    loaded = json.loads(row["colors_json"]) if (row and row["colors_json"]) else {}
+                except (json.JSONDecodeError, TypeError):
+                    loaded = {}
+                resp_colors = {k: _normalize_hex(loaded.get(k), default=custom_colors[k]) for k in THEME_DEFAULT_COLORS}
                 resp_db_id = db_id_val
-            elif resp_theme_id in THEME_MAP:
-                resp_theme_name = THEME_MAP[resp_theme_id]["name"]
-                resp_colors = THEME_MAP[resp_theme_id]["colors"]
+            elif theme_id in THEME_MAP:
+                resp_theme_name = THEME_MAP[theme_id]["name"]
+                resp_colors = THEME_MAP[theme_id]["colors"]
                 resp_db_id = None
             else:
                 resp_theme_name = "Custom"
@@ -2144,7 +2461,7 @@ async def update_theme(request: Request):
 
             return JSONResponse({
                 "success": True,
-                "theme_id": resp_theme_id,
+                "theme_id": theme_id,
                 "theme_name": resp_theme_name,
                 "db_id": resp_db_id,
                 "colors": resp_colors,
@@ -2161,7 +2478,7 @@ def delete_theme(theme_db_id: int):
         was_active = (active_theme == f"custom_{theme_db_id}")
         if was_active:
             set_setting(conn, "active_theme", "default")
-            cur_v = int(get_setting(conn, "theme_version", "1"))
+            cur_v = _safe_int(get_setting(conn, "theme_version", "1"), default=1, min_val=1)
             set_setting(conn, "theme_version", str(cur_v + 1))
         theme_ver = get_setting(conn, "theme_version", "1")
     return JSONResponse({
@@ -2176,7 +2493,7 @@ def reset_theme():
     with closing(get_db()) as conn, conn:
         set_setting(conn, "active_theme", "default")
         set_setting(conn, "theme_custom_colors", "")
-        cur_v = int(get_setting(conn, "theme_version", "1"))
+        cur_v = _safe_int(get_setting(conn, "theme_version", "1"), default=1, min_val=1)
         set_setting(conn, "theme_version", str(cur_v + 1))
     return RedirectResponse("/feeds", status_code=303)
 
@@ -2184,24 +2501,30 @@ def reset_theme():
 @app.post("/articles/mark-all-read")
 async def mark_all_read(request: Request):
     form = await request.form()
-    category = form.get("category", "all")
-    source = form.get("source", "all")
-    q = form.get("q", "")
+    category = _form_str(form, "category", "all")
+    source = _form_str(form, "source", "all")
+    q = _form_str(form, "q", "")
+    bookmarked = _form_str(form, "bookmarked", "0") in ("1", "true", "True")
+    history = _form_str(form, "history", "0") in ("1", "true", "True")
     with closing(get_db()) as conn, conn:
         params = []
         where_clauses = ["articles.status = 'unread'"]
+        if history:
+            where_clauses.append("articles.read_at IS NOT NULL")
+        elif bookmarked:
+            where_clauses.append("articles.is_bookmarked = 1")
         if category != "all":
-            where_clauses.append("feeds.category = ?")
+            where_clauses.append("LOWER(feeds.category) = LOWER(?)")
             params.append(category)
         if source != "all":
             where_clauses.append("feeds.id = ?")
             params.append(source)
         if q and q.strip():
-            search_term = f"%{q.strip()}%"
-            where_clauses.append("(articles.title LIKE ? OR articles.summary LIKE ?)")
+            search_term = f"%{_escape_like(q.strip())}%"
+            where_clauses.append(r"(articles.title LIKE ? ESCAPE '\' OR articles.summary LIKE ? ESCAPE '\')")
             params.extend([search_term, search_term])
         where_sql = " AND ".join(where_clauses)
-        now_str = datetime.now(timezone.utc).isoformat()
+        now_str = datetime.now(UTC).isoformat()
         sql = f"""
             UPDATE articles SET status = 'read', read_at = COALESCE(read_at, ?)
             WHERE id IN (
@@ -2247,25 +2570,26 @@ def get_contrast_text_color_blended(hex_color, opacity=1.0, bg_hex="#1a1d24"):
 def dynamic_css():
     with closing(get_db()) as conn:
         categories = get_categories(conn)
-        border_opacity = float(get_setting(conn, "border_opacity", "0.5"))
+        border_opacity = _safe_float(get_setting(conn, "border_opacity", "0.5"), default=0.5, min_val=0.0, max_val=1.0)
         theme_cfg = get_active_theme_config(conn)
         colors = theme_cfg["colors"]
-    theme_bg = colors.get("bg_card", "#21242c")
+    safe_colors = {k: _normalize_hex(colors.get(k), default=THEME_DEFAULT_COLORS[k]) for k in THEME_DEFAULT_COLORS}
+    theme_bg = safe_colors["bg_card"]
     lines = []
     lines.append(f"""
 :root {{
-  --bg: {colors.get('bg', '#14161b')};
-  --bg-elevated: {colors.get('bg_elevated', '#1c1f26')};
-  --bg-card: {colors.get('bg_card', '#21242c')};
-  --border: {colors.get('border', '#2f333d')};
-  --text: {colors.get('text', '#e6e6e6')};
-  --text-dim: {colors.get('text_dim', '#9aa0ab')};
-  --accent: {colors.get('accent', '#5b8cff')};
+  --bg: {safe_colors['bg']};
+  --bg-elevated: {safe_colors['bg_elevated']};
+  --bg-card: {safe_colors['bg_card']};
+  --border: {safe_colors['border']};
+  --text: {safe_colors['text']};
+  --text-dim: {safe_colors['text_dim']};
+  --accent: {safe_colors['accent']};
 }}
 """)
     for cat in categories:
         name = cat["name"]
-        color = cat["color"]
+        color = _normalize_hex(cat["color"], default="#888888")
         bg = hex_to_dark_bg(color, 0.15)
         cat_color = hex_to_rgba(color, border_opacity)
         text_color = get_contrast_text_color_blended(color, border_opacity, bg_hex=theme_bg)
@@ -2306,6 +2630,7 @@ def dynamic_css():
 @app.post("/categories/add")
 def add_category(name: str = Form(...), color: str = Form("#888888")):
     name = name.strip()
+    safe_color = _normalize_hex(color, default="#888888")
     if name:
         with closing(get_db()) as conn, conn:
             exists = conn.execute("SELECT 1 FROM categories WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
@@ -2313,7 +2638,7 @@ def add_category(name: str = Form(...), color: str = Form("#888888")):
                 max_pos = conn.execute("SELECT COALESCE(MAX(position), -1) as m FROM categories").fetchone()["m"]
                 conn.execute(
                     "INSERT INTO categories (name, color, position) VALUES (?, ?, ?)",
-                    (name, color, max_pos + 1),
+                    (name, safe_color, max_pos + 1),
                 )
     return RedirectResponse("/feeds", status_code=303)
 
@@ -2331,14 +2656,16 @@ def delete_category(name: str):
 
 @app.post("/categories/{name}/color")
 def update_category_color(name: str, color: str = Form(...)):
+    safe_color = _normalize_hex(color, default="#888888")
     with closing(get_db()) as conn, conn:
-        conn.execute("UPDATE categories SET color = ? WHERE name = ?", (color, name))
+        conn.execute("UPDATE categories SET color = ? WHERE name = ?", (safe_color, name))
     return RedirectResponse("/feeds", status_code=303)
 
 
 @app.post("/categories/{old_name}/edit")
 def edit_category(old_name: str, name: str = Form(...), color: str = Form(...)):
     name = name.strip()
+    safe_color = _normalize_hex(color, default="#888888")
     if name:
         with closing(get_db()) as conn, conn:
             if name != old_name:
@@ -2347,24 +2674,30 @@ def edit_category(old_name: str, name: str = Form(...), color: str = Form(...)):
                     (name, old_name),
                 ).fetchone()
                 if collision:
-                    # Only update color/re-assign feeds cleanly without silently replacing another category
-                    conn.execute("UPDATE categories SET color = ? WHERE name = ?", (color, old_name))
-                else:
-                    row = conn.execute("SELECT position FROM categories WHERE name = ?", (old_name,)).fetchone()
-                    pos = row["position"] if row else 0
-                    conn.execute("DELETE FROM categories WHERE name = ?", (old_name,))
-                    conn.execute("INSERT INTO categories (name, color, position) VALUES (?, ?, ?)", (name, color, pos))
-                    conn.execute("UPDATE feeds SET category = ? WHERE LOWER(category) = LOWER(?)", (name, old_name))
+                    # Leave existing categories untouched on case-insensitive name collision
+                    return RedirectResponse("/feeds", status_code=303)
+                row = conn.execute("SELECT position FROM categories WHERE name = ?", (old_name,)).fetchone()
+                pos = row["position"] if row else 0
+                conn.execute("DELETE FROM categories WHERE name = ?", (old_name,))
+                conn.execute("INSERT INTO categories (name, color, position) VALUES (?, ?, ?)", (name, safe_color, pos))
+                conn.execute("UPDATE feeds SET category = ? WHERE LOWER(category) = LOWER(?)", (name, old_name))
             else:
-                conn.execute("UPDATE categories SET color = ? WHERE name = ?", (color, old_name))
+                conn.execute("UPDATE categories SET color = ? WHERE name = ?", (safe_color, old_name))
     return RedirectResponse("/feeds", status_code=303)
 
 
 @app.post("/categories/reorder")
 async def reorder_categories(request: Request):
-    data = await request.json()
+    try:
+        data = await request.json()
+    except ValueError:
+        return JSONResponse({"status": "error", "detail": "Invalid JSON"}, status_code=400)
+    if not isinstance(data, dict):
+        return JSONResponse({"status": "error", "detail": "Expected JSON object"}, status_code=400)
     order = data.get("order", [])
-    if order and isinstance(order, list):
+    if not isinstance(order, list) or not all(isinstance(x, str) for x in order):
+        return JSONResponse({"status": "error", "detail": "Invalid order list"}, status_code=400)
+    if order:
         with closing(get_db()) as conn, conn:
             for idx, cat_name in enumerate(order):
                 conn.execute("UPDATE categories SET position = ? WHERE name = ?", (idx, cat_name))

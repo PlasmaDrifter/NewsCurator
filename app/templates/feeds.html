@@ -288,9 +288,9 @@
             </div>
             <div class="setting-item-desc">
               {% if check_for_updates %}
-                Automatically check GitHub releases (Current: {{ app_version|default('v0.8.10') }})
+                Automatically check GitHub releases (Current: {{ app_version|default('v0.8.11') }})
               {% else %}
-                Update checks disabled (Current: {{ app_version|default('v0.8.10') }})
+                Update checks disabled (Current: {{ app_version|default('v0.8.11') }})
               {% endif %}
             </div>
           </div>
@@ -928,7 +928,7 @@ function updateModalPreviewColor(color) {
   if (preview) {
     preview.style.backgroundColor = hexToRgba(normColor, 0.15);
     preview.style.borderColor = hexToRgba(normColor, 0.5);
-    preview.style.color = '#c7cbd3';
+    preview.style.color = 'var(--text)';
   }
 }
 
@@ -998,12 +998,6 @@ function handleModalBackdropClick(e) {
     closeCategoryModal();
   }
 }
-
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    closeCategoryModal();
-  }
-});
 
 function submitCategoryDelete() {
   if (!activeEditCategory) return;
@@ -1141,7 +1135,7 @@ function updateFaviconFileName(input) {
 
 /* --- THEME CUSTOMIZER LOGIC --- */
 let SAVED_THEME_COLORS = {{ theme_colors | tojson }};
-let SAVED_THEME_ID = "{{ active_theme }}";
+let SAVED_THEME_ID = {{ active_theme | tojson }};
 const THEME_PRESETS_DATA = {{ theme_presets | tojson }};
 const CUSTOM_THEMES_DATA = {{ custom_themes | tojson }};
 
@@ -1272,6 +1266,13 @@ function selectSavedTheme(themeId) {
   applyLiveDOMTheme(currentThemeDraft);
 }
 
+function safeHexColor(val, fallback = '#888888') {
+  if (typeof val === 'string' && /^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/.test(val.trim())) {
+    return val.trim();
+  }
+  return fallback;
+}
+
 function renderSavedThemeCard(themeObj) {
   const savedGrid = document.getElementById('theme-saved-grid');
   if (!savedGrid) return;
@@ -1282,14 +1283,19 @@ function renderSavedThemeCard(themeObj) {
     card.className = 'theme-preset-card theme-saved-card';
     savedGrid.appendChild(card);
   }
+  const c = themeObj.colors || {};
+  const bg = safeHexColor(c.bg, '#14161b');
+  const bgCard = safeHexColor(c.bg_card, '#21242c');
+  const border = safeHexColor(c.border, '#2f333d');
+  const accent = safeHexColor(c.accent, '#5b8cff');
   card.title = themeObj.name;
   card.onclick = function() { selectSavedTheme(themeObj.id); };
   card.innerHTML = `
     <div class="theme-preset-swatches">
-      <span class="theme-swatch" style="background: ${themeObj.colors.bg};"></span>
-      <span class="theme-swatch" style="background: ${themeObj.colors.bg_card};"></span>
-      <span class="theme-swatch" style="background: ${themeObj.colors.border};"></span>
-      <span class="theme-swatch" style="background: ${themeObj.colors.accent};"></span>
+      <span class="theme-swatch" style="background: ${bg};"></span>
+      <span class="theme-swatch" style="background: ${bgCard};"></span>
+      <span class="theme-swatch" style="background: ${border};"></span>
+      <span class="theme-swatch" style="background: ${accent};"></span>
     </div>
     <div class="theme-preset-info">
       <span class="theme-preset-name">${escapeHtml(themeObj.name)}</span>
@@ -1989,6 +1995,11 @@ document.addEventListener('keydown', function(e) {
     const themeModal = document.getElementById('theme-modal');
     if (themeModal && themeModal.style.display !== 'none') {
       closeThemeModal();
+      return;
+    }
+    const categoryModal = document.getElementById('category-edit-modal');
+    if (categoryModal && categoryModal.style.display !== 'none') {
+      closeCategoryModal();
     }
   }
 });

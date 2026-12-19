@@ -46,7 +46,7 @@ Source management dashboard for adding RSS feeds, toggling feeds on/off, creatin
 - **Dynamic Infinite Scrolling**
 - **Configurable Step Scrolling (3, 4, or 5 Rows)**
 - **Configurable Refresh Interval (15, 30, 60 Min or Custom)**
-- **Configurable Data Retention (7, 14, 30 Days)**
+- **Configurable Data Retention (Unviewed: 7, 14, 30 Days; Recently Viewed: 7, 14, 30, 60, 90 Days)**
 - **Customizable Website Favicon**
 - **Category Drag-and-Drop Reordering & Modal Editor**
 - **Private & Lightweight**
@@ -66,17 +66,20 @@ NewsCurator/
 │   ├── requirements.txt           # Python dependencies
 │   ├── app/
 │   │   └── main.py                # FastAPI backend routes, background feed parser, DB models, API
-│   ├── data/                      # Persistent SQLite database directory
-│   │   └── news.db                # SQLite database snapshot (feeds, articles, categories, settings)
+│   ├── data/                      # Runtime SQLite database & uploads (gitignored)
+│   │   ├── news.db                # Created automatically on startup
+│   │   └── uploads/               # User-uploaded custom favicons
 │   ├── static/
 │   │   ├── favicons/              # Preset website favicon SVG assets
 │   │   └── style.css              # Custom dark-theme styling, grid & table CSS, animations
-│   └── templates/
-│       ├── base.html              # Base Jinja2 layout, centered search box, and navigation bar
-│       ├── feeds.html             # Manage Sources, Retention & Settings configuration UI
-│       └── index.html             # News feed dashboard with dynamic infinite scroll
-├── newscurator-data/              # Database backup reference
-│   └── news.db                    # SQLite database snapshot
+│   ├── templates/
+│   │   ├── base.html              # Base Jinja2 layout, centered search box, and navigation bar
+│   │   ├── feeds.html             # Manage Sources, Retention & Settings configuration UI
+│   │   └── index.html             # News feed dashboard with dynamic infinite scroll
+│   └── tests/
+│       └── test_main.py           # Unit & integration tests (isolated temporary DB)
+├── newscurator-data/              # Legacy database snapshot
+│   └── news.db                    # Older SQLite snapshot (legacy schema)
 └── screenshots/                   # Application screenshots
     ├── grid-view.png              # News dashboard in Card Grid view
     ├── table-view.png             # News dashboard in Table view
@@ -109,7 +112,7 @@ cd NewsCurator
 The installer automatically:
 - Creates a dedicated Python virtual environment (`app/.venv`).
 - Installs all dependencies from `requirements.txt`.
-- Configures and enables a user systemd service (`~/.config/systemd/user/newscurator.service`).
+- Configures and enables a user systemd service (`~/.config/systemd/user/newscurator.service`), bound to `127.0.0.1:5006` by default (set `NEWSCURATOR_HOST=0.0.0.0` before running `./install.sh` only on a trusted local network; NewsCurator has no user authentication).
 - Installs the application icon and desktop launcher menu entry.
 - Reloads `systemd --user` and starts `newscurator.service`.
 
@@ -136,13 +139,31 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Run the application
-uvicorn app.main:app --host 0.0.0.0 --port 5006
+# Run the application (localhost only; NewsCurator has no authentication)
+uvicorn app.main:app --host 127.0.0.1 --port 5006
 ```
 
 ---
 
-### 3. Managing the Systemd Service
+### 3. Remote Access via Tailscale (Recommended)
+
+Because NewsCurator binds to `127.0.0.1:5006` by default, it stays unreachable from public Wi-Fi and LAN devices. To access it securely from your other devices over your tailnet (HTTPS, tailnet-only):
+
+```bash
+sudo tailscale serve --bg --https=5006 http://127.0.0.1:5006
+```
+
+- Open **`https://<machine>.<tailnet>.ts.net:5006`** from any device on your tailnet (using `http://<tailscale-ip>:5006` will fail because Tailscale Serve terminates HTTPS on your MagicDNS hostname).
+- Keep using **`http://localhost:5006`** on the host machine itself.
+- Specifying `--https=5006` leaves port `443` free if another service already uses `tailscale serve`.
+- To check or remove the mapping later: `tailscale serve status` / `sudo tailscale serve --https=5006 off`.
+- (Optional) Run `sudo tailscale set --operator=$USER` once if you want to manage `tailscale serve` without `sudo`.
+
+If you do not use Tailscale and only need access on a trusted private home LAN, you can run `NEWSCURATOR_HOST=0.0.0.0 ./install.sh`. Avoid `0.0.0.0` on public Wi-Fi since NewsCurator has no authentication.
+
+---
+
+### 4. Managing the Systemd Service
 
 When installed with `./install.sh`, the service runs as a systemd user unit:
 
@@ -162,7 +183,7 @@ systemctl --user stop newscurator.service
 
 ---
 
-### 4. Updating
+### 5. Updating
 
 To update an existing installation to the latest version:
 
@@ -186,12 +207,14 @@ systemctl --user restart newscurator.service
 
 ## Database Schema
 
-The application uses SQLite with four core tables:
+The application uses SQLite (WAL mode, foreign keys enabled) with six tables:
 
-- **`feeds`**: Registered RSS feed URLs, feed names, category associations, enabled state, and `last_fetched` ISO timestamps.
-- **`articles`**: Ingested articles (`guid`, `title`, `link`, `summary`, `image_url`, `published`, `fetched_at`, `status`, `is_bookmarked`).
-- **`categories`**: Category names and their custom HEX color codes.
-- **`settings`**: User configuration key-value pairs (`colored_borders`, `border_opacity`, `border_size`, `step_scroll_rows`, `card_compact`, `retention_days`, `refresh_interval`, `open_in_new_tab`, etc.).
+- **`feeds`**: Registered RSS feed URLs, feed names, category associations, enabled state, `last_fetched`, `last_error`, `etag`, and `last_modified`.
+- **`articles`**: Ingested articles (`feed_id`, `guid`, `title`, `link`, `summary`, `content`, `image_url`, `published`, `fetched_at`, `status`, `is_bookmarked`, `read_at`) with per-feed uniqueness `UNIQUE(feed_id, guid)`.
+- **`categories`**: Category names, custom HEX color codes, and display `position`.
+- **`settings`**: User configuration key-value pairs (`colored_borders`, `border_opacity`, `border_size`, `step_scroll_rows`, `card_compact`, `retention_days`, `history_retention_days`, `refresh_interval`, `open_in_new_tab`, `active_theme`, `favicon`, etc.).
+- **`custom_favicons`**: User-uploaded favicon metadata (`title`, `path`, `created_at`).
+- **`custom_themes`**: Saved user theme presets (`name`, `colors_json`, `created_at`).
 
 ---
 
