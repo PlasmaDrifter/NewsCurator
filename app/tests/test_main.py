@@ -223,6 +223,14 @@ def test_status_interval_and_reorder_validation(client_and_db):
     assert ok_status.status_code == 200
     assert ok_status.json()["status"] == "read"
 
+    missing_json = client.post("/article/999999/status", json={"status": "read"})
+    assert missing_json.status_code == 404
+    assert missing_json.json() == {"success": False}
+
+    missing_form = client.post("/article/999999/status", data={"status": "unread"})
+    assert missing_form.status_code == 404
+    assert missing_form.json() == {"success": False}
+
     client.post("/settings/update-interval", data={"refresh_interval": "999999999"}, follow_redirects=False)
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT value FROM settings WHERE key = 'refresh_interval'").fetchone()[0] == "1440"
