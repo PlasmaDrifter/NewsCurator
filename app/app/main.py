@@ -1858,9 +1858,11 @@ async def set_status(request: Request, article_id: int):
     with closing(get_db()) as conn, conn:
         if status == "read":
             now_str = datetime.now(UTC).isoformat()
-            conn.execute("UPDATE articles SET status = ?, read_at = ? WHERE id = ?", (status, now_str, article_id))
+            cur = conn.execute("UPDATE articles SET status = ?, read_at = ? WHERE id = ?", (status, now_str, article_id))
         else:
-            conn.execute("UPDATE articles SET status = ?, read_at = NULL WHERE id = ?", (status, article_id))
+            cur = conn.execute("UPDATE articles SET status = ?, read_at = NULL WHERE id = ?", (status, article_id))
+        if cur.rowcount == 0:
+            return JSONResponse({"success": False}, status_code=404)
 
     accept = request.headers.get("accept", "")
     if "text/html" in accept and "application/json" not in accept and request.headers.get("sec-fetch-dest") == "document":
